@@ -11,6 +11,7 @@
 
 #define ZERO	0
 #define T0      5
+#define T1      6
 #define S0      8
 #define S1      9
 
