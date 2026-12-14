@@ -1083,7 +1083,7 @@ static int examine_progbuf(struct target *target)
 		return ERROR_FAIL;
 
 	riscv_program_init(&program, target);
-	riscv_program_insert(&program, sw(S0, S0, 0));
+	riscv_program_insert(&program, sw(S0, S0, 0)); // In capmode the auipc got a cap, so this succeeds
 	int result = riscv_program_exec(&program, target);
 
 	if (result != ERROR_OK) {
@@ -1444,36 +1444,52 @@ static int csr_read_progbuf(struct target *target, uint64_t *value,
 	return register_read_abstract(target, value, GDB_REGNO_S0) != ERROR_OK;
 }
 
-static int cheri_progbuf_inspect(struct target *target, uint32_t inspect_instr, unsigned int treg)
+static int cheri_progbuf_inspect(struct target *target, uint32_t inspect_instr,
+		unsigned int outreg, unsigned int tmpreg)
 {
 	struct riscv_program program;
 	RISCV013_INFO(info);
 	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+	if (riscv_program_insert(&program, csrrw(outreg, outreg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(tmpreg, tmpreg, CSR_DSCRATCH1)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrr(tmpreg, CSR_DROOTC)) != ERROR_OK)
 		return ERROR_FAIL;
 	if (riscv_program_insert(&program, inspect_instr) != ERROR_OK)
 		return ERROR_FAIL;
 	// Change for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, sd(treg, 0, info->dataaddr)) != ERROR_OK)
+	if (riscv_program_insert(&program, sd(outreg, tmpreg, info->dataaddr)) != ERROR_OK)
 		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+	// Restore via CSRR as defence-in-depth against leaking root cap
+	if (riscv_program_insert(&program, csrr(tmpreg, CSR_DSCRATCH1)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(outreg, outreg, CSR_DSCRATCH0)) != ERROR_OK)
 		return ERROR_FAIL;
 	return riscv_program_exec(&program, target);
 }
 
-static int cheri_progbuf_inject(struct target *target, uint32_t inject_instr, unsigned int treg)
+static int cheri_progbuf_inject(struct target *target, uint32_t inject_instr,
+		unsigned int inreg, unsigned int tmpreg)
 {
 	struct riscv_program program;
 	RISCV013_INFO(info);
 	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+	if (riscv_program_insert(&program, csrrw(inreg, inreg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(tmpreg, tmpreg, CSR_DSCRATCH1)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrr(tmpreg, CSR_DROOTC)) != ERROR_OK)
 		return ERROR_FAIL;
 	// Change for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, ld(treg, 0, info->dataaddr)) != ERROR_OK)
+	if (riscv_program_insert(&program, ld(inreg, tmpreg, info->dataaddr)) != ERROR_OK)
 		return ERROR_FAIL;
 	if (riscv_program_insert(&program, inject_instr) != ERROR_OK)
 		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+	// Restore via CSRR as defence-in-depth against leaking root cap
+	if (riscv_program_insert(&program, csrr(tmpreg, CSR_DSCRATCH1)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(inreg, inreg, CSR_DSCRATCH0)) != ERROR_OK)
 		return ERROR_FAIL;
 	return riscv_program_exec(&program, target);
 }
@@ -1487,17 +1503,18 @@ static int cheri_gpr_read_progbuf(struct target *target, riscv_reg_t *value,
 	/* Read value */
 	const unsigned int csreg = number - GDB_REGNO_CNULL;
 	const unsigned int treg0 = (csreg == S0) ? S1 : S0;
+	const unsigned int treg1 = (csreg == T0) ? T1 : T0;
 	if (register_read_abstract(target, &value->value, csreg) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Read meta */
-	if (cheri_progbuf_inspect(target, yhir(treg0, csreg), treg0) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, yhir(treg0, csreg), treg0, treg1) != ERROR_OK)
 		return ERROR_FAIL;
 	if (read_abstract_arg(target, &value->meta, 0, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Read tag */
-	if (cheri_progbuf_inspect(target, ytagr(treg0, csreg), treg0) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, ytagr(treg0, csreg), treg0, treg1) != ERROR_OK)
 		return ERROR_FAIL;
 	riscv_reg_value_t tag;
 	if (read_abstract_arg(target, &tag, 0, riscv_xlen(target)) != ERROR_OK)
@@ -1540,13 +1557,13 @@ static int cheri_csr_read_progbuf(struct target *target, riscv_reg_t *value,
 		return ERROR_FAIL;
 
 	/* Read meta */
-	if (cheri_progbuf_inspect(target, yhir(S1, S0), S1) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, yhir(S1, S0), S1, T0) != ERROR_OK)
 		return ERROR_FAIL;
 	if (read_abstract_arg(target, &value->meta, 0, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Read tag */
-	if (cheri_progbuf_inspect(target, ytagr(S1, S0), S1) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, ytagr(S1, S0), S1, T0) != ERROR_OK)
 		return ERROR_FAIL;
 	riscv_reg_value_t tag;
 	if (read_abstract_arg(target, &tag, 0, riscv_xlen(target)) != ERROR_OK)
@@ -1712,6 +1729,7 @@ static int cheri_gpr_write_progbuf(struct target *target, enum gdb_regno number,
 
 	const unsigned int cdreg = number - GDB_REGNO_CNULL;
 	const unsigned int treg0 = (cdreg == S0) ? S1 : S0;
+	const unsigned int treg1 = (cdreg == T0) ? T1 : T0;
 
 	/* Write value */
 	if (register_write_abstract(target, cdreg, value.value) != ERROR_OK)
@@ -1722,7 +1740,7 @@ static int cheri_gpr_write_progbuf(struct target *target, enum gdb_regno number,
 		return ERROR_FAIL;
 
 	struct riscv_program program;
-	if (cheri_progbuf_inject(target, yhiw(cdreg, cdreg, treg0), treg0) != ERROR_OK)
+	if (cheri_progbuf_inject(target, yhiw(cdreg, cdreg, treg0), treg0, treg1) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Write tag */
@@ -1773,7 +1791,7 @@ static int cheri_csr_write_progbuf(struct target *target, enum gdb_regno number,
 	if (write_abstract_arg(target, 0, value.meta, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
-	if (cheri_progbuf_inject(target, yhiw(S0, S0, S1), S1) != ERROR_OK)
+	if (cheri_progbuf_inject(target, yhiw(S0, S0, S1), S1, T0) != ERROR_OK)
 		return ERROR_FAIL;
 
 	struct riscv_program program;
@@ -2264,20 +2282,8 @@ static int examine_cheri_access(struct target *target)
 {
 	RISCV013_INFO(info);
 
-	/*   The following features, which are optional in Sdext, must be implemented for use with Zcheripurecap
-	 *   in current CHERI extension specification (v0.9.0):
-	 *   - The hartinfo register must be implemented.
-	 *   - All harts which support Zcheripurecap must provide hartinfo.nscratch of at least 1 and
-	 *     implement the dscratch0c register.
-	 *   - All harts which support Zcheripurecap must provide hartinfo.datasize of at least 1 and
-	 *     hartinfo.dataaccess of 0.
-	 *   - The program buffer must be implemented, with abstractcs.progbufsize of at least 4 if
-	 *     dmstatus.impebreak is 1, or at least 5 if dmstatus.impebreak is 0.
-	 *
-	 * See https://github.com/riscv/riscv-cheri/releases/tag/v0.9.0-prerelease */
-
-	if (info->nscratch == 0 || info->dataaccess != 0 || info->datasize == 0 ||
-			!has_sufficient_progbuf(target, 5)) {
+	if (info->nscratch < 2 || info->dataaccess != 0 || info->datasize == 0 ||
+			!has_sufficient_progbuf(target, 8)) {
 		LOG_TARGET_ERROR(target, "CHERI debugger is not available on this target. As the "
 		    "Sdext implementation does not fulfill the requirments for Sdext with "
 			"Zcheripurecap. (nscratch=%d, dataaccess=%d, datasize=%d, progbufsize=%d, "
