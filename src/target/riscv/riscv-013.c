@@ -1444,13 +1444,45 @@ static int csr_read_progbuf(struct target *target, uint64_t *value,
 	return register_read_abstract(target, value, GDB_REGNO_S0) != ERROR_OK;
 }
 
+static int cheri_progbuf_inspect(struct target *target, uint32_t inspect_instr, unsigned int treg)
+{
+	struct riscv_program program;
+	RISCV013_INFO(info);
+	riscv_program_init(&program, target);
+	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, inspect_instr) != ERROR_OK)
+		return ERROR_FAIL;
+	// Change for CVA6: access data CSRs via memory map instead
+	if (riscv_program_insert(&program, sd(treg, 0, info->dataaddr)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	return riscv_program_exec(&program, target);
+}
+
+static int cheri_progbuf_inject(struct target *target, uint32_t inject_instr, unsigned int treg)
+{
+	struct riscv_program program;
+	RISCV013_INFO(info);
+	riscv_program_init(&program, target);
+	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	// Change for CVA6: access data CSRs via memory map instead
+	if (riscv_program_insert(&program, ld(treg, 0, info->dataaddr)) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, inject_instr) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_program_insert(&program, csrrw(treg, treg, CSR_DSCRATCH0)) != ERROR_OK)
+		return ERROR_FAIL;
+	return riscv_program_exec(&program, target);
+}
+
 static int cheri_gpr_read_progbuf(struct target *target, riscv_reg_t *value,
 		enum gdb_regno number)
 {
 	assert(target->state == TARGET_HALTED);
 	assert(number >= GDB_REGNO_CNULL && number <= GDB_REGNO_C31);
-
-	RISCV013_INFO(info);
 
 	/* Read value */
 	const unsigned int csreg = number - GDB_REGNO_CNULL;
@@ -1459,34 +1491,13 @@ static int cheri_gpr_read_progbuf(struct target *target, riscv_reg_t *value,
 		return ERROR_FAIL;
 
 	/* Read meta */
-	struct riscv_program program;
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, yhir(treg0, csreg)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, sd(treg0, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, yhir(treg0, csreg), treg0) != ERROR_OK)
 		return ERROR_FAIL;
 	if (read_abstract_arg(target, &value->meta, 0, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Read tag */
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, ytagr(treg0, csreg)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, sd(treg0, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, ytagr(treg0, csreg), treg0) != ERROR_OK)
 		return ERROR_FAIL;
 	riscv_reg_value_t tag;
 	if (read_abstract_arg(target, &tag, 0, riscv_xlen(target)) != ERROR_OK)
@@ -1515,8 +1526,6 @@ static int cheri_csr_read_progbuf(struct target *target, riscv_reg_t *value,
 			csrreg == CSR_DDDC ||
 			csrreg == CSR_DROOTC);
 
-	RISCV013_INFO(info);
-
 	if (riscv013_reg_save(target, GDB_REGNO_S0) != ERROR_OK)
 		return ERROR_FAIL;
 
@@ -1531,33 +1540,13 @@ static int cheri_csr_read_progbuf(struct target *target, riscv_reg_t *value,
 		return ERROR_FAIL;
 
 	/* Read meta */
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, yhir(S1, S0)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, sd(S1, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, yhir(S1, S0), S1) != ERROR_OK)
 		return ERROR_FAIL;
 	if (read_abstract_arg(target, &value->meta, 0, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Read tag */
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, ytagr(S1, S0)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, sd(S1, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
+	if (cheri_progbuf_inspect(target, ytagr(S1, S0), S1) != ERROR_OK)
 		return ERROR_FAIL;
 	riscv_reg_value_t tag;
 	if (read_abstract_arg(target, &tag, 0, riscv_xlen(target)) != ERROR_OK)
@@ -1721,8 +1710,6 @@ static int cheri_gpr_write_progbuf(struct target *target, enum gdb_regno number,
 	assert(target->state == TARGET_HALTED);
 	assert(number >= GDB_REGNO_CNULL && number <= GDB_REGNO_C31);
 
-	RISCV013_INFO(info);
-
 	const unsigned int cdreg = number - GDB_REGNO_CNULL;
 	const unsigned int treg0 = (cdreg == S0) ? S1 : S0;
 
@@ -1735,17 +1722,7 @@ static int cheri_gpr_write_progbuf(struct target *target, enum gdb_regno number,
 		return ERROR_FAIL;
 
 	struct riscv_program program;
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, ld(treg0, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, yhiw(cdreg, cdreg, treg0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(treg0, treg0, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
+	if (cheri_progbuf_inject(target, yhiw(cdreg, cdreg, treg0), treg0) != ERROR_OK)
 		return ERROR_FAIL;
 
 	/* Write tag */
@@ -1785,8 +1762,6 @@ static int cheri_csr_write_progbuf(struct target *target, enum gdb_regno number,
 			csrreg == CSR_DDDC ||
 			csrreg == CSR_DROOTC);
 
-	RISCV013_INFO(info);
-
 	if (riscv013_reg_save(target, GDB_REGNO_S0) != ERROR_OK)
 		return ERROR_FAIL;
 
@@ -1798,19 +1773,10 @@ static int cheri_csr_write_progbuf(struct target *target, enum gdb_regno number,
 	if (write_abstract_arg(target, 0, value.meta, riscv_xlen(target)) != ERROR_OK)
 		return ERROR_FAIL;
 
+	if (cheri_progbuf_inject(target, yhiw(S0, S0, S1), S1) != ERROR_OK)
+		return ERROR_FAIL;
+
 	struct riscv_program program;
-	riscv_program_init(&program, target);
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-        // Hack for CVA6: access data CSRs via memory map instead
-	if (riscv_program_insert(&program, ld(S1, 0, info->dataaddr)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, yhiw(S0, S0, S1)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_insert(&program, csrrw(S1, S1, CSR_DSCRATCH0)) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_program_exec(&program, target) != ERROR_OK)
-		return ERROR_FAIL;
 
 	/* Write tag */
 	if (value.tag) {
@@ -2415,7 +2381,7 @@ static int examine(struct target *target)
 
 	info->nscratch = get_field(hartinfo, DM_HARTINFO_NSCRATCH);
 	info->datasize = get_field(hartinfo, DM_HARTINFO_DATASIZE);
-        // Hack for CVA6: ignore reported dataaccess and always assume zero
+	// Change for CVA6: ignore reported dataaccess and always assume zero
 	info->dataaccess = 0;
 	info->dataaddr = get_field(hartinfo, DM_HARTINFO_DATAADDR);
 
